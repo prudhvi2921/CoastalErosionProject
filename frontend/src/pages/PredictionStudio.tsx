@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Calendar,
   CheckCircle2,
@@ -23,46 +23,89 @@ interface PredictionStudioProps {
   onNavigateTab: (tab: string, params?: any) => void;
 }
 
+const DEFAULT_FALLBACK_SEGMENTS = [
+  'Visakhapatnam RK Beach',
+  'Marina Beach Sector B',
+  'Malpe Coastline North',
+  'Miami Beach',
+  'Outer Banks',
+];
+
 export const PredictionStudio: React.FC<PredictionStudioProps> = ({
   initialSegment,
   currentDataset,
 }) => {
-  const [selectedSegment, setSelectedSegment] = useState<string>(initialSegment || 'Visakhapatnam RK Beach');
+  // Dynamically populate location dropdown options from detected dataset values
+  const availableSegments = useMemo(() => {
+    if (currentDataset) {
+      if (currentDataset.segments && currentDataset.segments.length > 0) {
+        return currentDataset.segments;
+      }
+      const locCol = currentDataset.column_mapping?.locationColumn;
+      if (locCol && currentDataset.raw_data?.length) {
+        const extracted = Array.from(
+          new Set(
+            currentDataset.raw_data
+              .map((row) => String(row[locCol] ?? '').trim())
+              .filter((val) => val.length > 0 && val.toLowerCase() !== 'nan')
+          )
+        ).sort();
+        if (extracted.length > 0) return extracted;
+      }
+      return ['ALL'];
+    }
+    return DEFAULT_FALLBACK_SEGMENTS;
+  }, [currentDataset]);
+
+  const numericTargetCandidates = useMemo(() => {
+    const raw = currentDataset?.raw_data || [];
+    if (raw.length === 0) return [];
+    const timeCol = currentDataset?.column_mapping?.timeColumn;
+    const locCol = currentDataset?.column_mapping?.locationColumn;
+    return Object.keys(raw[0]).filter((col) => {
+      if (col === timeCol || col === locCol) return false;
+      const sampleVals = raw.slice(0, 10).map((r) => r[col]).filter((v) => v !== null && v !== undefined && v !== '');
+      if (sampleVals.length === 0) return false;
+      const numericCount = sampleVals.filter((v) => !Number.isNaN(Number(v))).length;
+      return numericCount / sampleVals.length >= 0.7;
+    });
+  }, [currentDataset]);
+
+  const [selectedSegment, setSelectedSegment] = useState<string>(() => {
+    if (initialSegment && availableSegments.includes(initialSegment)) {
+      return initialSegment;
+    }
+    return availableSegments[0] || 'ALL';
+  });
+  const [selectedTargetCol, setSelectedTargetCol] = useState<string>(
+    currentDataset?.column_mapping?.targetColumn || ''
+  );
   const [horizonYears, setHorizonYears] = useState<number>(5);
-  const targetType = 'shoreline_position';
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [predictionResult, setPredictionResult] = useState<PredictionResult | null>(null);
 
-  // Available segments in dataset
-  const availableSegments = currentDataset?.segments?.length
-    ? currentDataset.segments
-    : ['Visakhapatnam RK Beach', 'Marina Beach Sector B', 'Malpe Coastline North', 'Miami Beach', 'Outer Banks'];
+  const detectedTimeCol = currentDataset?.column_mapping?.timeColumn;
+  const detectedLocationCol = currentDataset?.column_mapping?.locationColumn;
+  const activeTargetCol = selectedTargetCol || currentDataset?.column_mapping?.targetColumn || '';
 
-  useEffect(() => {
-    if (initialSegment && availableSegments.includes(initialSegment)) {
-      setSelectedSegment(initialSegment);
-    } else if (availableSegments.length > 0 && !availableSegments.includes(selectedSegment)) {
-      setSelectedSegment(availableSegments[0]);
-    }
-  }, [initialSegment, availableSegments]);
-
-  // Run initial prediction on load if not already computed
-  useEffect(() => {
-    if (!predictionResult) {
-      handleRunPrediction();
-    }
-  }, [selectedSegment]);
-
-  const handleRunPrediction = async () => {
+  const runPredictionFor = async (segmentToRun: string, targetOverride?: string) => {
     setIsRunning(true);
     setErrorMsg(null);
+    const resolvedTarget = targetOverride !== undefined ? targetOverride : activeTargetCol;
+    const inferredTargetType = /rate/i.test(resolvedTarget) ? 'erosion_rate' : 'shoreline_position';
+
     try {
       const res = await api.runPrediction({
         dataset_id: currentDataset?.id,
-        segment: selectedSegment,
+        segment: segmentToRun,
+        time_col: detectedTimeCol || undefined,
+        target_col: resolvedTarget || undefined,
+        location_col: currentDataset
+          ? (detectedLocationCol || 'None')
+          : undefined,
         horizon: horizonYears,
-        target_type: targetType,
+        target_type: resolvedTarget ? inferredTargetType : undefined,
       });
       setPredictionResult(res);
     } catch (err: any) {
@@ -70,6 +113,22 @@ export const PredictionStudio: React.FC<PredictionStudioProps> = ({
     } finally {
       setIsRunning(false);
     }
+  };
+
+  // Sync selected location & target column when dataset or initialSegment changes, then run forecast once
+  useEffect(() => {
+    const nextSegment =
+      initialSegment && availableSegments.includes(initialSegment)
+        ? initialSegment
+        : availableSegments[0] || 'ALL';
+    const nextTarget = currentDataset?.column_mapping?.targetColumn || '';
+    setSelectedSegment(nextSegment);
+    setSelectedTargetCol(nextTarget);
+    runPredictionFor(nextSegment, nextTarget);
+  }, [currentDataset?.id, currentDataset?.column_mapping?.locationColumn, currentDataset?.column_mapping?.targetColumn, initialSegment, availableSegments.join('|')]);
+
+  const handleRunPrediction = () => {
+    runPredictionFor(selectedSegment);
   };
 
   const handleDownloadPdf = () => {
@@ -128,65 +187,117 @@ export const PredictionStudio: React.FC<PredictionStudioProps> = ({
       {errorMsg && <ErrorAlert message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
 
       {/* Modeling Controls Bar */}
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-4 rounded-2xl sm:rounded-3xl bg-[#0a1628] border border-slate-800 p-4 sm:p-5 shadow-xl">
-        {/* Reach Selector (4 cols on laptop) */}
-        <div className="md:col-span-4 space-y-1.5">
-          <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-            <MapPin className="h-3.5 w-3.5 text-cyan-400" />
-            Target Coastal Reach / Transect
-          </label>
-          <select
-            value={selectedSegment}
-            onChange={(e) => setSelectedSegment(e.target.value)}
-            className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-xs font-medium text-white focus:border-cyan-500 focus:outline-none"
-          >
-            {availableSegments.map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {/* Forecast Horizon Slider (5 cols on laptop) */}
-        <div className="md:col-span-5 space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label className="font-semibold text-slate-300 flex items-center gap-1.5">
-              <Calendar className="h-3.5 w-3.5 text-cyan-400" />
-              Horizon: <span className="font-mono text-cyan-400 font-bold">{horizonYears} Years</span>
+      <div className="rounded-2xl sm:rounded-3xl bg-[#0a1628] border border-slate-800 p-4 sm:p-5 shadow-xl space-y-3.5">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+          {/* Reach Selector (4 cols on laptop) */}
+          <div className="md:col-span-4 space-y-1.5">
+            <label className="text-xs font-semibold text-slate-300 flex items-center justify-between gap-1.5">
+              <span className="flex items-center gap-1.5">
+                <MapPin className="h-3.5 w-3.5 text-cyan-400" />
+                Target Coastal Reach / Location
+              </span>
+              {detectedLocationCol && (
+                <span className="text-[10px] font-mono text-cyan-300 bg-cyan-950/70 px-1.5 py-0.5 rounded border border-cyan-800/40">
+                  Col: {detectedLocationCol}
+                </span>
+              )}
             </label>
-            <span className="font-mono text-[10px] sm:text-[11px] text-slate-400 font-medium">
-              Target Year: <span className="text-white font-bold">{calculateTargetYear()}</span>
-            </span>
+            <select
+              value={selectedSegment}
+              onChange={(e) => {
+                const next = e.target.value;
+                setSelectedSegment(next);
+                runPredictionFor(next);
+              }}
+              className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-xs font-medium text-white focus:border-cyan-500 focus:outline-none"
+            >
+              {availableSegments.map((s) => (
+                <option key={s} value={s}>
+                  {s === 'ALL' ? 'All Locations (Whole Dataset)' : s}
+                </option>
+              ))}
+            </select>
           </div>
-          <input
-            type="range"
-            min="1"
-            max="20"
-            step="1"
-            value={horizonYears}
-            onChange={(e) => setHorizonYears(parseInt(e.target.value))}
-            className="w-full accent-cyan-500 cursor-pointer mt-1"
-          />
-          <div className="flex justify-between text-[10px] text-slate-500">
-            <span>+1 Yr</span>
-            <span>+5 Yrs</span>
-            <span>+10 Yrs</span>
-            <span>+20 Yrs</span>
+
+          {/* Forecast Horizon Slider (5 cols on laptop) */}
+          <div className="md:col-span-5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label className="font-semibold text-slate-300 flex items-center gap-1.5">
+                <Calendar className="h-3.5 w-3.5 text-cyan-400" />
+                Horizon: <span className="font-mono text-cyan-400 font-bold">{horizonYears} Years</span>
+              </label>
+              <span className="font-mono text-[10px] sm:text-[11px] text-slate-400 font-medium">
+                Target Year: <span className="text-white font-bold">{calculateTargetYear()}</span>
+              </span>
+            </div>
+            <input
+              type="range"
+              min="1"
+              max="20"
+              step="1"
+              value={horizonYears}
+              onChange={(e) => setHorizonYears(parseInt(e.target.value))}
+              className="w-full accent-cyan-500 cursor-pointer mt-1"
+            />
+            <div className="flex justify-between text-[10px] text-slate-500">
+              <span>+1 Yr</span>
+              <span>+5 Yrs</span>
+              <span>+10 Yrs</span>
+              <span>+20 Yrs</span>
+            </div>
+          </div>
+
+          {/* Run Button (3 cols on laptop, full width on mobile) */}
+          <div className="md:col-span-3 flex items-end">
+            <button
+              onClick={handleRunPrediction}
+              disabled={isRunning}
+              className="w-full flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white py-2.5 px-4 text-xs font-bold shadow-lg shadow-cyan-600/30 transition-all disabled:opacity-50"
+            >
+              <Play className={`h-4 w-4 fill-current ${isRunning ? 'animate-spin' : ''}`} />
+              <span>{isRunning ? 'Calculating...' : 'Run Trend Forecast'}</span>
+            </button>
           </div>
         </div>
 
-        {/* Run Button (3 cols on laptop, full width on mobile) */}
-        <div className="md:col-span-3 flex items-end">
-          <button
-            onClick={handleRunPrediction}
-            disabled={isRunning}
-            className="w-full flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white py-2.5 px-4 text-xs font-bold shadow-lg shadow-cyan-600/30 transition-all disabled:opacity-50"
-          >
-            <Play className={`h-4 w-4 fill-current ${isRunning ? 'animate-spin' : ''}`} />
-            <span>{isRunning ? 'Calculating...' : 'Run Trend Forecast'}</span>
-          </button>
-        </div>
+        {/* Detected Schema Mapping Strip */}
+        {currentDataset && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3 text-[11px] text-slate-400">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-500 font-medium">Active Column Mapping:</span>
+              <span className="rounded-lg bg-slate-900 border border-slate-800 px-2 py-0.5 font-mono text-slate-200">
+                Time: <strong className="text-cyan-300">{detectedTimeCol || 'Auto'}</strong>
+              </span>
+              <span className="rounded-lg bg-slate-900 border border-slate-800 px-2 py-0.5 font-mono text-slate-200">
+                Location: <strong className="text-cyan-300">{detectedLocationCol || 'None'}</strong>
+              </span>
+              <span className="rounded-lg bg-slate-900 border border-slate-800 px-2 py-0.5 font-mono text-slate-200">
+                Target: <strong className="text-emerald-300">{activeTargetCol || 'Auto'}</strong>
+              </span>
+            </div>
+
+            {numericTargetCandidates.length > 1 && (
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] text-slate-400 font-medium">Target Metric:</label>
+                <select
+                  value={activeTargetCol}
+                  onChange={(e) => {
+                    const nextTarget = e.target.value;
+                    setSelectedTargetCol(nextTarget);
+                    runPredictionFor(selectedSegment, nextTarget);
+                  }}
+                  className="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1 text-[11px] font-mono text-white focus:border-cyan-500 focus:outline-none"
+                >
+                  {numericTargetCandidates.map((col) => (
+                    <option key={col} value={col}>
+                      {col}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {isRunning && !predictionResult ? (
@@ -293,9 +404,9 @@ export const PredictionStudio: React.FC<PredictionStudioProps> = ({
                     </thead>
                     <tbody className="divide-y divide-slate-800/50">
                       {predictionResult.future?.map((f: any, idx: number) => {
-                        const yr = f.Year || f.StandardTime;
-                        const pos = f.PredictedPosition_m || f.StandardTarget;
-                        const base = predictionResult.lastHistoricalPositionM || 0;
+                        const yr = f.Year ?? f.StandardTime;
+                        const pos = f.PredictedPosition_m ?? f.StandardTarget;
+                        const base = predictionResult.lastHistoricalPositionM ?? 0;
                         const loss = base - pos;
                         return (
                           <tr key={idx} className="hover:bg-slate-800/30 transition-colors">
@@ -306,7 +417,7 @@ export const PredictionStudio: React.FC<PredictionStudioProps> = ({
                               {pos.toFixed(2)} m
                             </td>
                             <td className="py-2.5 font-mono text-right text-red-400">
-                              -{Math.abs(loss).toFixed(2)} m
+                              {loss >= 0 ? `-${Math.abs(loss).toFixed(2)} m` : `+${Math.abs(loss).toFixed(2)} m`}
                             </td>
                           </tr>
                         );

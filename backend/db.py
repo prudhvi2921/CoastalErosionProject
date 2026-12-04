@@ -197,27 +197,49 @@ def update_dataset_preprocessing(
     valid_count: int,
     rejected_count: int,
     validation_errors: List[Dict],
-    segments: List[str]
+    segments: List[str],
+    column_mapping: Optional[Dict[str, str]] = None,
 ):
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("""
-    UPDATE datasets SET
-        cleaned_data = ?,
-        valid_row_count = ?,
-        rejected_row_count = ?,
-        validation_errors = ?,
-        segments = ?,
-        status = 'PREPROCESSED'
-    WHERE id = ?
-    """, (
-        json.dumps(cleaned_data),
-        valid_count,
-        rejected_count,
-        json.dumps(validation_errors),
-        json.dumps(segments),
-        dataset_id
-    ))
+    if column_mapping is not None:
+        cursor.execute("""
+        UPDATE datasets SET
+            cleaned_data = ?,
+            valid_row_count = ?,
+            rejected_row_count = ?,
+            validation_errors = ?,
+            segments = ?,
+            column_mapping = ?,
+            status = 'PREPROCESSED'
+        WHERE id = ?
+        """, (
+            json.dumps(cleaned_data),
+            valid_count,
+            rejected_count,
+            json.dumps(validation_errors),
+            json.dumps(segments),
+            json.dumps(column_mapping),
+            dataset_id
+        ))
+    else:
+        cursor.execute("""
+        UPDATE datasets SET
+            cleaned_data = ?,
+            valid_row_count = ?,
+            rejected_row_count = ?,
+            validation_errors = ?,
+            segments = ?,
+            status = 'PREPROCESSED'
+        WHERE id = ?
+        """, (
+            json.dumps(cleaned_data),
+            valid_count,
+            rejected_count,
+            json.dumps(validation_errors),
+            json.dumps(segments),
+            dataset_id
+        ))
     conn.commit()
     conn.close()
 

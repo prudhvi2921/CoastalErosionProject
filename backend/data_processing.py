@@ -27,18 +27,95 @@ def read_csv_safely(csv_path: str) -> pd.DataFrame:
     return df
 
 
+def _normalize_col(name: str) -> str:
+    """Normalize a column name for keyword matching without mutating the original name."""
+    return str(name).strip().lower().replace(" ", "_").replace("-", "_")
+
+
+def _match_column(
+    candidates: List[str],
+    keywords: List[str],
+    exclude: Optional[set] = None,
+) -> Optional[str]:
+    """Match the best column from candidates: exact normalized matches first, then substring matches."""
+    excluded = exclude or set()
+    pool = [c for c in candidates if c not in excluded]
+    if not pool:
+        return None
+
+    # 1. Exact normalized match
+    for kw in keywords:
+        for col in pool:
+            if _normalize_col(col) == kw:
+                return col
+
+    # 2. Substring match
+    for kw in keywords:
+        for col in pool:
+            if kw in _normalize_col(col):
+                return col
+
+    return None
+
+
+def detect_location_column(
+    all_columns: List[str],
+    text_columns: Optional[List[str]] = None,
+    numeric_columns: Optional[List[str]] = None,
+    exclude: Optional[set] = None,
+) -> Optional[str]:
+    """Dynamically detect a location/segment column from arbitrary CSV headers."""
+    location_keywords = [
+        "location",
+        "segment",
+        "coastal_segment",
+        "site_name",
+        "area",
+        "site",
+        "beach",
+        "transect",
+        "region",
+        "station",
+        "place",
+        "zone",
+        "reach",
+    ]
+    excluded = exclude or set()
+
+    # Prefer text/categorical columns first so numeric metrics like Area_SqKm don't shadow Location
+    if text_columns:
+        matched = _match_column(text_columns, location_keywords, exclude=excluded)
+        if matched:
+            return matched
+
+    matched = _match_column(all_columns, location_keywords, exclude=excluded)
+    if matched:
+        return matched
+
+    if text_columns:
+        ignored_text = {"datasource", "data_source", "source", "notes", "comment", "comments", "remarks"}
+        fallback_text = [
+            c for c in text_columns
+            if c not in excluded and _normalize_col(c) not in ignored_text
+        ]
+        if fallback_text:
+            return fallback_text[0]
+
+    return None
+
+
 def inspect_dataset(csv_path: str) -> Dict[str, Any]:
     """
     Inspect an uploaded CSV dataset:
-      - Detects all column names.
-      - Infeers column data types (numeric vs text/categorical).
+      - Detects all column names (preserving original names).
+      - Infers column data types (numeric vs text/categorical).
       - Extracts first 10 rows preview.
       - Computes intelligent auto-mapping suggestions for Time, Location, and Target.
       - Discovers available location segments.
     """
     df = read_csv_safely(csv_path)
     all_columns = list(df.columns)
-    
+
     numeric_columns: List[str] = []
     text_columns: List[str] = []
     column_types: Dict[str, str] = {}
@@ -66,55 +143,56 @@ def inspect_dataset(csv_path: str) -> Dict[str, Any]:
 
     # Auto-detection heuristic for Time column
     time_keywords = ["year", "date", "time", "period", "survey_year", "yr", "timestamp"]
-    suggested_time = None
-    for kw in time_keywords:
-        for col in all_columns:
-            if col.lower() == kw or kw in col.lower():
-                suggested_time = col
-                break
-        if suggested_time:
-            break
+    suggested_time = _match_column(all_columns, time_keywords)
     if not suggested_time and numeric_columns:
         suggested_time = numeric_columns[0]
 
-    # Auto-detection heuristic for Location column
-    location_keywords = ["segment", "location", "area", "coastal_segment", "site", "beach", "transect", "region", "station", "place"]
-    suggested_location = None
-    for kw in location_keywords:
-        for col in all_columns:
-            if col.lower() == kw or kw in col.lower():
-                suggested_location = col
-                break
-        if suggested_location:
-            break
-    if not suggested_location and text_columns:
-        # Pick text column with multiple non-unique strings or reasonable categories
-        suggested_location = text_columns[0]
+    # Auto-detection heuristic for Location column (never hardcoded to "Segment")
+    time_excluded = {suggested_time} if suggested_time else set()
+    suggested_location = detect_location_column(
+        all_columns=all_columns,
+        text_columns=text_columns,
+        numeric_columns=numeric_columns,
+        exclude=time_excluded,
+    )
 
     # Auto-detection heuristic for Target column
     target_keywords = [
-        "shoreline_position", "shorelineposition_m", "shorelineposition", "shoreline_pos",
-        "beach_width", "position", "erosion_rate", "erosionrate_m_per_yr", "shoreline_change",
-        "retreat", "width", "distance"
+        "shoreline_position",
+        "shorelineposition_m",
+        "shorelineposition",
+        "shoreline_pos",
+        "beach_width",
+        "erosion_rate",
+        "erosionrate_m_per_yr",
+        "shoreline_change",
+        "position",
+        "retreat",
+        "width",
+        "distance",
+        "rate",
+        "change",
     ]
-    suggested_target = None
-    for kw in target_keywords:
-        for col in numeric_columns:
-            if col.lower() == kw or kw in col.lower():
-                suggested_target = col
-                break
-        if suggested_target:
-            break
+    target_excluded = set(time_excluded)
+    if suggested_location:
+        target_excluded.add(suggested_location)
+
+    suggested_target = _match_column(numeric_columns, target_keywords, exclude=target_excluded)
     if not suggested_target and numeric_columns:
-        # Pick a numeric column different from time
-        available_numeric = [c for c in numeric_columns if c != suggested_time]
+        coord_cols = {"latitude", "longitude", "lat", "lng", "lon"}
+        available_numeric = [
+            c for c in numeric_columns
+            if c not in target_excluded and _normalize_col(c) not in coord_cols
+        ]
+        if not available_numeric:
+            available_numeric = [c for c in numeric_columns if c not in target_excluded]
         suggested_target = available_numeric[0] if available_numeric else numeric_columns[0]
 
     # Extract unique values for location column if present
     locations: List[str] = []
     if suggested_location and suggested_location in df.columns:
         raw_locs = df[suggested_location].dropna().astype(str).str.strip().unique()
-        locations = sorted([loc for loc in raw_locs if loc])
+        locations = sorted([loc for loc in raw_locs if loc and loc.lower() != "nan"])
 
     return {
         "columns": all_columns,
@@ -162,9 +240,10 @@ def clean_dynamic_data(
     actual_location = "All Locations"
     available_locations = []
 
-    if location_col and str(location_col).strip() and str(location_col).strip() != "None" and location_col in work.columns:
-        work[location_col] = work[location_col].astype(str).str.strip()
-        available_locations = sorted(list(set(work[location_col].dropna().unique())))
+    if location_col and str(location_col).strip() and str(location_col).strip().lower() != "none" and location_col in work.columns:
+        raw_loc = work[location_col].where(work[location_col].notna(), "").astype(str).str.strip()
+        work[location_col] = raw_loc
+        available_locations = sorted(list({v for v in raw_loc if v}))
 
         if location_val and str(location_val).strip() and str(location_val).strip() != "ALL":
             loc_clean = str(location_val).strip()
@@ -187,20 +266,24 @@ def clean_dynamic_data(
                     f"Please select a specific location/segment to analyze."
                 )
             actual_location = "All Locations (Aggregated)"
-    elif location_col and location_col not in work.columns and str(location_col).strip() != "None":
+    elif location_col and location_col not in work.columns and str(location_col).strip().lower() != "none":
         raise ValueError(f"Location column '{location_col}' not found in dataset.")
 
-    # Time column numeric parsing
-    # If time column is formatted like '2015-06-01' or dates, extract year or numeric timestamp
-    raw_time = work[time_col].astype(str)
-    parsed_dates = pd.to_datetime(raw_time, errors="coerce")
-    if parsed_dates.notna().sum() > len(work) * 0.7:
-        work["_NumericTime"] = parsed_dates.dt.year + (parsed_dates.dt.dayofyear / 365.25)
-        # If all years are whole years without specific dates, keep whole years
-        if (parsed_dates.dt.month == 1).all() and (parsed_dates.dt.day == 1).all():
-            work["_NumericTime"] = parsed_dates.dt.year
+    # Time column numeric parsing (prefer direct numeric values like years before date parsing)
+    numeric_time = pd.to_numeric(work[time_col], errors="coerce")
+    if numeric_time.notna().sum() > len(work) * 0.7:
+        work["_NumericTime"] = numeric_time
     else:
-        work["_NumericTime"] = pd.to_numeric(work[time_col], errors="coerce")
+        raw_time = work[time_col].astype(str)
+        parsed_dates = pd.to_datetime(raw_time, errors="coerce")
+        if parsed_dates.notna().sum() > len(work) * 0.7:
+            valid_dates = parsed_dates.dropna()
+            if len(valid_dates) > 0 and (valid_dates.dt.month == 1).all() and (valid_dates.dt.day == 1).all():
+                work["_NumericTime"] = parsed_dates.dt.year
+            else:
+                work["_NumericTime"] = parsed_dates.dt.year + ((parsed_dates.dt.dayofyear - 1) / 365.25)
+        else:
+            work["_NumericTime"] = numeric_time
 
     # Target column numeric conversion
     work["_NumericTarget"] = pd.to_numeric(work[target_col], errors="coerce")
@@ -299,16 +382,14 @@ def load_data(csv_path: str) -> pd.DataFrame:
     return df
 
 
-def get_segments(csv_path: str, location_col: str = "Segment") -> List[str]:
-    """Legacy segment extractor."""
+def get_segments(csv_path: str, location_col: Optional[str] = None) -> List[str]:
+    """Extract unique location values using explicit or dynamically detected location column."""
     try:
         df = read_csv_safely(csv_path)
-        # Check requested location_col or fallback to auto-detected text column
-        if location_col in df.columns:
-            segments = [str(s).strip() for s in df[location_col].dropna().unique() if str(s).strip()]
+        if location_col and location_col in df.columns:
+            segments = [str(s).strip() for s in df[location_col].dropna().unique() if str(s).strip() and str(s).strip().lower() != "nan"]
             return sorted(list(set(segments)))
-        
-        # Fallback inspection
+
         insp = inspect_dataset(csv_path)
         return insp.get("locations", [])
     except Exception:
@@ -316,12 +397,13 @@ def get_segments(csv_path: str, location_col: str = "Segment") -> List[str]:
 
 
 def clean_data(df: pd.DataFrame, segment: Optional[str] = None) -> pd.DataFrame:
-    """Legacy cleaner for Year, Segment, ShorelinePosition_m."""
+    """Legacy cleaner with dynamic fallback for location column."""
+    detected_loc = detect_location_column(list(df.columns))
     cleaned = clean_dynamic_data(
         df,
         time_col="Year",
         target_col="ShorelinePosition_m",
-        location_col="Segment" if "Segment" in df.columns else None,
+        location_col=detected_loc,
         location_val=segment,
         min_records=2  # legacy allowed 2
     )

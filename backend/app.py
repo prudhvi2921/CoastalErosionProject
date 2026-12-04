@@ -187,7 +187,7 @@ def inspect_segments():
         else:
             return jsonify({"error": "No CSV file or data provided"}), 400
 
-        loc_col = request.form.get("location_col") or (request.json or {}).get("location_col", "Segment")
+        loc_col = request.form.get("location_col") or (request.json or {}).get("location_col")
         segments = get_segments(temp_path, location_col=loc_col)
         return jsonify(sanitize_for_json({"status": "success", "segments": segments}))
     except Exception as exc:
@@ -224,7 +224,8 @@ def analyze():
 
     if segment:
         segment = str(segment).strip()
-    if location_col and (location_col.lower() in ["none", "null", "all", ""]):
+    explicit_no_location = bool(location_col and str(location_col).strip().lower() in ["none", "null", "all"])
+    if explicit_no_location or not location_col:
         location_col = None
 
     horizon_raw = form_data.get("horizon", 5)
@@ -246,11 +247,11 @@ def analyze():
 
     try:
         # If columns weren't explicitly provided, auto-inspect
-        if not time_col or not target_col:
+        if not time_col or not target_col or (location_col is None and not explicit_no_location):
             inspection = inspect_dataset(csv_path)
             time_col = time_col or inspection["autoMapping"]["timeColumn"]
             target_col = target_col or inspection["autoMapping"]["targetColumn"]
-            if not location_col and inspection["autoMapping"]["locationColumn"]:
+            if location_col is None and not explicit_no_location and inspection["autoMapping"]["locationColumn"]:
                 location_col = inspection["autoMapping"]["locationColumn"]
 
         # 1. Process & Clean Dynamic Dataset (enforces >= 5 records)

@@ -29,10 +29,10 @@ export const DataWorkspace: React.FC<DataWorkspaceProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Column Mappings State
-  const [timeCol, setTimeCol] = useState<string>('Year');
-  const [targetCol, setTargetCol] = useState<string>('ShorelinePosition_m');
-  const [locationCol, setLocationCol] = useState<string>('Segment');
+  // Column Mappings State (dynamically populated from dataset inspection)
+  const [timeCol, setTimeCol] = useState<string>('');
+  const [targetCol, setTargetCol] = useState<string>('');
+  const [locationCol, setLocationCol] = useState<string>('None');
 
   // Preview Tabs
   const [previewTab, setPreviewTab] = useState<'cleaned' | 'raw' | 'validation'>('cleaned');
@@ -48,9 +48,10 @@ export const DataWorkspace: React.FC<DataWorkspaceProps> = ({
   // Update mappings when current dataset changes
   React.useEffect(() => {
     if (currentDataset?.column_mapping) {
-      setTimeCol(currentDataset.column_mapping.timeColumn || 'Year');
-      setTargetCol(currentDataset.column_mapping.targetColumn || 'ShorelinePosition_m');
-      setLocationCol(currentDataset.column_mapping.locationColumn || 'Segment');
+      const cols = currentDataset.raw_data?.length ? Object.keys(currentDataset.raw_data[0]) : [];
+      setTimeCol(currentDataset.column_mapping.timeColumn || cols[0] || '');
+      setTargetCol(currentDataset.column_mapping.targetColumn || cols[1] || cols[0] || '');
+      setLocationCol(currentDataset.column_mapping.locationColumn || 'None');
     }
   }, [currentDataset]);
 

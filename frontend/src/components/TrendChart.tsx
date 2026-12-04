@@ -27,9 +27,16 @@ export const TrendChart: React.FC<TrendChartProps> = ({ prediction }) => {
 
   // 1. Add historical points
   hist.forEach((h: any) => {
-    const yr = h.Year !== undefined ? h.Year : h.StandardTime;
-    const pos = h.ShorelinePosition_m !== undefined ? h.ShorelinePosition_m : h.StandardTarget;
-    const rate = h.RateOfChange_m_per_yr !== undefined ? h.RateOfChange_m_per_yr : null;
+    const yr = h.Year ?? h.StandardTime;
+    const pos = h.ShorelinePosition_m ?? h.StandardTarget;
+    const rate =
+      h.RateOfChange_m_per_yr !== undefined
+        ? h.RateOfChange_m_per_yr
+        : h.RateOfChange !== undefined
+          ? h.RateOfChange
+          : h.ErosionRate_m_per_yr !== undefined
+            ? h.ErosionRate_m_per_yr
+            : null;
 
     // Linear regression model line value at this year
     const regressed = prediction.slope * yr + prediction.intercept;

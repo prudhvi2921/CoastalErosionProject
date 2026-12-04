@@ -115,12 +115,12 @@ class PreprocessRequest(BaseModel):
 class PredictionRunRequest(BaseModel):
     dataset_id: Optional[str] = None
     csv_data: Optional[str] = None
-    segment: str
-    time_col: Optional[str] = "Year"
-    target_col: Optional[str] = "ShorelinePosition_m"
-    location_col: Optional[str] = "Segment"
+    segment: Optional[str] = None
+    time_col: Optional[str] = None
+    target_col: Optional[str] = None
+    location_col: Optional[str] = None
     horizon: int = Field(5, ge=1, le=50)
-    target_type: Optional[str] = "shoreline_position"
+    target_type: Optional[str] = None
 
 
 class RiskAssessRequest(BaseModel):
@@ -456,6 +456,61 @@ def load_sample_dataset_endpoint(type: str = Query("default")):
     return sanitize(saved)
 
 
+def _clean_records_for_export(df: pd.DataFrame) -> List[Dict[str, Any]]:
+    """Strip internal underscore-prefixed columns while preserving original CSV columns and standard metrics."""
+    export_cols = [c for c in df.columns if not str(c).startswith("_")]
+    return df[export_cols].to_dict(orient="records")
+
+
+def _normalize_optional_col(col_name: Optional[str]) -> Optional[str]:
+    if col_name is None:
+        return None
+    stripped = str(col_name).strip()
+    if stripped.lower() in {"", "none", "null", "all"}:
+        return None
+    return stripped
+
+
+def _resolve_columns_for_run(
+    req: PredictionRunRequest,
+    df: pd.DataFrame,
+    inspection: Dict[str, Any],
+    saved_mapping: Optional[Dict[str, Any]] = None,
+) -> tuple[str, str, Optional[str], str]:
+    """
+    Resolve time, target, location columns and target_type dynamically without hardcoding 'Segment'.
+    Priority: explicit request param -> dataset saved mapping (if valid) -> auto-detected inspection mapping.
+    """
+    auto_map = inspection.get("autoMapping", {})
+    saved = saved_mapping or {}
+    cols = set(df.columns)
+
+    time_col = _normalize_optional_col(req.time_col)
+    if not time_col:
+        saved_time = _normalize_optional_col(saved.get("timeColumn"))
+        time_col = saved_time if (saved_time and saved_time in cols) else auto_map.get("timeColumn", "")
+
+    target_col = _normalize_optional_col(req.target_col)
+    if not target_col:
+        saved_target = _normalize_optional_col(saved.get("targetColumn"))
+        target_col = saved_target if (saved_target and saved_target in cols) else auto_map.get("targetColumn", "")
+
+    if req.location_col is not None:
+        location_col = _normalize_optional_col(req.location_col)
+    elif "locationColumn" in saved:
+        saved_loc = _normalize_optional_col(saved.get("locationColumn"))
+        location_col = saved_loc if (saved_loc and saved_loc in cols) else None
+    else:
+        location_col = _normalize_optional_col(auto_map.get("locationColumn"))
+
+    target_type = req.target_type
+    if not target_type or target_type == "auto":
+        target_lower = (target_col or "").lower()
+        target_type = "erosion_rate" if "rate" in target_lower else "shoreline_position"
+
+    return time_col, target_col, location_col, target_type
+
+
 @app.post("/api/v1/datasets/{dataset_id}/preprocess")
 def preprocess_dataset_endpoint(dataset_id: str, req: PreprocessRequest):
     dataset = get_dataset(dataset_id)
@@ -471,26 +526,71 @@ def preprocess_dataset_endpoint(dataset_id: str, req: PreprocessRequest):
     df.to_csv(temp_csv, index=False)
 
     try:
-        cleaned = process_dynamic(
-            csv_path=temp_csv,
-            time_col=req.time_col,
-            target_col=req.target_col,
-            location_col=req.location_col,
-            location_val=req.location_val,
-            min_records=5
-        )
+        loc_col = _normalize_optional_col(req.location_col)
+        loc_val = _normalize_optional_col(req.location_val)
+
+        if loc_col and loc_col not in df.columns:
+            raise ValueError(f"Location column '{loc_col}' not found in dataset. Available: {', '.join(df.columns)}")
+
+        available_segments: List[str] = []
+        if loc_col and loc_col in df.columns:
+            raw_locs = df[loc_col].dropna().astype(str).str.strip()
+            available_segments = sorted(list({v for v in raw_locs if v and v.lower() != "nan"}))
+
+        if loc_col and len(available_segments) > 1 and not loc_val:
+            # Clean each location group independently so multi-location datasets preprocess cleanly
+            cleaned_parts = []
+            for seg in available_segments:
+                try:
+                    part = clean_dynamic_data(
+                        df,
+                        time_col=req.time_col,
+                        target_col=req.target_col,
+                        location_col=loc_col,
+                        location_val=seg,
+                        min_records=2,
+                    )
+                    cleaned_parts.append(compute_dynamic_changes(part))
+                except ValueError:
+                    continue
+            if cleaned_parts:
+                cleaned = pd.concat(cleaned_parts, ignore_index=True)
+            else:
+                cleaned = process_dynamic(
+                    csv_path=temp_csv,
+                    time_col=req.time_col,
+                    target_col=req.target_col,
+                    location_col=loc_col,
+                    location_val="ALL",
+                    min_records=5,
+                )
+        else:
+            cleaned = process_dynamic(
+                csv_path=temp_csv,
+                time_col=req.time_col,
+                target_col=req.target_col,
+                location_col=loc_col,
+                location_val=loc_val,
+                min_records=5,
+            )
+            if not available_segments:
+                available_segments = cleaned.attrs.get("available_segments", [])
 
         validation_errors = validate_csv_dataframe(df)
-        available_segments = cleaned.attrs.get("available_segments", dataset.get("segments", []))
-
-        cleaned_records = cleaned.to_dict(orient="records")
+        cleaned_records = _clean_records_for_export(cleaned)
+        updated_mapping = {
+            "timeColumn": req.time_col,
+            "targetColumn": req.target_col,
+            "locationColumn": loc_col or "",
+        }
         update_dataset_preprocessing(
             dataset_id=dataset_id,
             cleaned_data=cleaned_records,
             valid_count=len(cleaned),
             rejected_count=len(df) - len(cleaned),
             validation_errors=validation_errors,
-            segments=available_segments
+            segments=available_segments,
+            column_mapping=updated_mapping,
         )
 
         updated = get_dataset(dataset_id)
@@ -512,12 +612,14 @@ def run_prediction_endpoint(req: PredictionRunRequest):
     df = None
     csv_temp_path = None
     dataset_name = "Dynamic Custom Dataset"
+    saved_mapping: Optional[Dict[str, Any]] = None
 
     if req.dataset_id:
         ds = get_dataset(req.dataset_id)
         if not ds:
             raise HTTPException(status_code=404, detail=f"Dataset ID '{req.dataset_id}' not found")
         dataset_name = ds.get("name", dataset_name)
+        saved_mapping = ds.get("column_mapping") or {}
         raw_rows = ds.get("raw_data", [])
         if not raw_rows:
             raise HTTPException(status_code=400, detail="Dataset contains no records")
@@ -539,22 +641,29 @@ def run_prediction_endpoint(req: PredictionRunRequest):
         df.to_csv(csv_temp_path, index=False)
 
     try:
-        # Clean dynamic data for specified segment
+        # Dynamically inspect and resolve columns without hardcoding 'Segment'
         inspection = inspect_dataset(csv_temp_path)
-        time_col = req.time_col or inspection["autoMapping"]["timeColumn"]
-        target_col = req.target_col or inspection["autoMapping"]["targetColumn"]
-        location_col = req.location_col or inspection["autoMapping"]["locationColumn"]
+        time_col, target_col, location_col, target_type = _resolve_columns_for_run(
+            req=req,
+            df=df,
+            inspection=inspection,
+            saved_mapping=saved_mapping,
+        )
+
+        location_val = req.segment.strip() if req.segment and req.segment.strip() else None
+        if location_val == "ALL":
+            location_val = "ALL"
 
         cleaned = process_dynamic(
             csv_path=csv_temp_path,
             time_col=time_col,
             target_col=target_col,
-            location_col=location_col if location_col else None,
-            location_val=req.segment if req.segment != "ALL" else None,
+            location_col=location_col,
+            location_val=location_val,
             min_records=5
         )
 
-        actual_segment = cleaned.attrs.get("segment_name", req.segment or "Observed Coastal Reach")
+        actual_segment = cleaned.attrs.get("segment_name", location_val or "Observed Coastal Reach")
         available_segments = cleaned.attrs.get("available_segments", [actual_segment])
 
         # Linear Regression Model Fit & Projection
@@ -571,7 +680,7 @@ def run_prediction_endpoint(req: PredictionRunRequest):
         projected_retreat = round(abs(final_hist_val - predicted_val), 3)
 
         # Configurable Risk Assessment
-        annual_retreat_rate = trend.erosion_rate_m_per_yr if req.target_type != "erosion_rate" else abs(float(cleaned["StandardTarget"].mean()))
+        annual_retreat_rate = trend.erosion_rate_m_per_yr if target_type != "erosion_rate" else abs(float(cleaned["StandardTarget"].mean()))
         risk = classify_risk(
             annual_erosion_rate_m_per_yr=annual_retreat_rate,
             low_max=thresholds["low_max"],
@@ -603,6 +712,9 @@ def run_prediction_endpoint(req: PredictionRunRequest):
             target_label=target_col
         )
 
+        history_records = _clean_records_for_export(cleaned)
+        future_records = future.to_dict(orient="records")
+
         # Save to database
         saved_run = save_prediction_run({
             "id": run_id,
@@ -622,8 +734,8 @@ def run_prediction_endpoint(req: PredictionRunRequest):
             "risk_description": risk.description,
             "risk_action_priority": risk.action_priority,
             "risk_recommendations": risk.recommendations,
-            "history_data": cleaned.to_dict(orient="records"),
-            "future_data": future.to_dict(orient="records"),
+            "history_data": history_records,
+            "future_data": future_records,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "trend_chart_url": f"/static/charts/{trend_chart_filename}",
             "rate_chart_url": f"/static/charts/{rate_chart_filename}",
@@ -635,7 +747,7 @@ def run_prediction_endpoint(req: PredictionRunRequest):
             "selectedTimeColumn": time_col,
             "selectedTargetColumn": target_col,
             "selectedLocationColumn": location_col or "None",
-            "targetType": req.target_type,
+            "targetType": target_type,
             "segment": actual_segment,
             "availableSegments": available_segments,
             "recordCount": int(len(cleaned)),
@@ -658,8 +770,8 @@ def run_prediction_endpoint(req: PredictionRunRequest):
             "riskColor": risk.color,
             "riskActionPriority": risk.action_priority,
             "riskRecommendations": risk.recommendations,
-            "history": cleaned.to_dict(orient="records"),
-            "future": future.to_dict(orient="records"),
+            "history": history_records,
+            "future": future_records,
             "trendChartUrl": f"/static/charts/{trend_chart_filename}",
             "erosionRateChartUrl": f"/static/charts/{rate_chart_filename}",
             "createdAt": datetime.now(timezone.utc).isoformat()
@@ -733,15 +845,17 @@ def get_segments_endpoint():
             rate = float(matched_run.get("erosion_rate_m_per_yr", 1.5))
             risk_info = classify_risk(rate, thresholds["low_max"], thresholds["moderate_max"], thresholds["high_max"])
             hist = full_run.get("history_data", []) if full_run else []
-            base_pos = float(hist[0].get("ShorelinePosition_m", 120.0)) if hist else 120.0
-            last_pos = float(hist[-1].get("ShorelinePosition_m", 90.0)) if hist else 90.0
+            base_pos = float(hist[0].get("ShorelinePosition_m", hist[0].get("StandardTarget", 120.0))) if hist else 120.0
+            last_pos = float(hist[-1].get("ShorelinePosition_m", hist[-1].get("StandardTarget", 90.0))) if hist else 90.0
+            base_yr = int(hist[0].get("Year", hist[0].get("StandardTime", 2012))) if hist else 2012
+            last_yr = int(hist[-1].get("Year", hist[-1].get("StandardTime", 2025))) if hist else 2025
 
             results.append({
                 "name": name,
                 "latitude": coords["lat"],
                 "longitude": coords["lng"],
-                "baselineYear": 2012,
-                "latestYear": 2025,
+                "baselineYear": base_yr,
+                "latestYear": last_yr,
                 "baselinePosition": base_pos,
                 "latestPosition": last_pos,
                 "erosionRate": rate,

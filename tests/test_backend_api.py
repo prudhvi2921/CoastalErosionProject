@@ -165,3 +165,157 @@ def test_report_generation_endpoints():
         pdf_res = client.get(f"/api/v1/reports/{run_id}/pdf")
         assert pdf_res.status_code == 200
         assert pdf_res.headers["content-type"] == "application/pdf"
+
+
+@pytest.mark.parametrize(
+    "filename,csv_content,expected_time,expected_loc_col,expected_target,expected_locations,test_segment",
+    [
+        (
+            "test_ex1_location.csv",
+            """Year,Location,Shoreline_Position
+2015,Miami Beach,120.5
+2016,Miami Beach,118.2
+2017,Miami Beach,116.0
+2018,Miami Beach,113.7
+2019,Miami Beach,111.4
+2020,Miami Beach,109.1
+2021,Miami Beach,106.8
+2022,Miami Beach,104.5
+2015,South Beach,85.0
+2016,South Beach,84.1
+2017,South Beach,83.2
+2018,South Beach,82.4
+2019,South Beach,81.5
+2020,South Beach,80.6
+2021,South Beach,79.8
+2022,South Beach,78.9
+""",
+            "Year",
+            "Location",
+            "Shoreline_Position",
+            ["Miami Beach", "South Beach"],
+            "Miami Beach",
+        ),
+        (
+            "test_ex2_area.csv",
+            """Date,Area,Erosion_Rate
+2014-01-01,Outer Banks,2.4
+2015-01-01,Outer Banks,2.6
+2016-01-01,Outer Banks,2.8
+2017-01-01,Outer Banks,3.1
+2018-01-01,Outer Banks,3.3
+2019-01-01,Outer Banks,3.5
+2020-01-01,Outer Banks,3.7
+""",
+            "Date",
+            "Area",
+            "Erosion_Rate",
+            ["Outer Banks"],
+            "Outer Banks",
+        ),
+        (
+            "test_ex3_coastal_segment.csv",
+            """Year,Coastal_Segment,Beach_Width,Shoreline_Change
+2010,Gold Coast,65.0,-1.2
+2011,Gold Coast,63.8,-1.5
+2012,Gold Coast,62.3,-1.1
+2013,Gold Coast,61.2,-1.4
+2014,Gold Coast,59.8,-1.6
+2015,Gold Coast,58.2,-1.3
+2016,Gold Coast,56.9,-1.8
+""",
+            "Year",
+            "Coastal_Segment",
+            "Beach_Width",
+            ["Gold Coast"],
+            "Gold Coast",
+        ),
+        (
+            "test_ex4_site_name.csv",
+            """Year,Site_Name,Shoreline_Position
+2016,Kovalam Cove,95.0
+2017,Kovalam Cove,93.5
+2018,Kovalam Cove,92.1
+2019,Kovalam Cove,90.6
+2020,Kovalam Cove,89.2
+2021,Kovalam Cove,87.8
+""",
+            "Year",
+            "Site_Name",
+            "Shoreline_Position",
+            ["Kovalam Cove"],
+            "Kovalam Cove",
+        ),
+    ],
+)
+def test_dynamic_location_and_target_datasets(
+    filename,
+    csv_content,
+    expected_time,
+    expected_loc_col,
+    expected_target,
+    expected_locations,
+    test_segment,
+):
+    """Verify upload, inspection, preprocessing, prediction, and reports for all custom column schemas."""
+    upload_res = client.post(
+        "/api/v1/datasets/upload",
+        files={"file": (filename, csv_content.encode("utf-8"), "text/csv")},
+    )
+    assert upload_res.status_code == 200, upload_res.text
+    ds = upload_res.json()
+
+    # 1. Original column names preserved in raw_data
+    raw_cols = list(ds["raw_data"][0].keys())
+    assert expected_time in raw_cols
+    assert expected_loc_col in raw_cols
+    assert expected_target in raw_cols
+
+    # 2. Dynamic column mapping & detected location dropdown values
+    assert ds["column_mapping"]["timeColumn"] == expected_time
+    assert ds["column_mapping"]["locationColumn"] == expected_loc_col
+    assert ds["column_mapping"]["targetColumn"] == expected_target
+    assert sorted(ds["segments"]) == sorted(expected_locations)
+
+    # 3. Preprocess dataset using detected columns (including multi-location datasets)
+    prep_res = client.post(
+        f"/api/v1/datasets/{ds['id']}/preprocess",
+        json={
+            "time_col": expected_time,
+            "target_col": expected_target,
+            "location_col": expected_loc_col,
+        },
+    )
+    assert prep_res.status_code == 200, prep_res.text
+    prepped = prep_res.json()
+    assert sorted(prepped["segments"]) == sorted(expected_locations)
+    assert expected_loc_col in list(prepped["cleaned_data"][0].keys())
+
+    # 4. Run prediction WITHOUT specifying location_col/time_col/target_col (auto-resolved from dataset)
+    pred_res = client.post(
+        "/api/v1/predictions/run",
+        json={
+            "dataset_id": ds["id"],
+            "segment": test_segment,
+            "horizon": 5,
+        },
+    )
+    assert pred_res.status_code == 200, pred_res.text
+    pred = pred_res.json()
+    assert pred["selectedLocationColumn"] == expected_loc_col
+    assert pred["selectedTimeColumn"] == expected_time
+    assert pred["selectedTargetColumn"] == expected_target
+    assert pred["segment"] == test_segment
+    assert sorted(pred["availableSegments"]) == sorted(expected_locations)
+    assert len(pred["future"]) == 5
+    assert expected_loc_col in pred["history"][0]
+
+    # 5. Reports remain functional for dynamic dataset runs
+    csv_rep = client.get(f"/api/v1/reports/{pred['id']}/csv")
+    assert csv_rep.status_code == 200
+    assert test_segment in csv_rep.text
+
+    pdf_rep = client.get(f"/api/v1/reports/{pred['id']}/pdf")
+    assert pdf_rep.status_code == 200
+    assert pdf_rep.headers["content-type"] == "application/pdf"
+
